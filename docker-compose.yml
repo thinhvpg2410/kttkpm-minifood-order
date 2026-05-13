@@ -1,0 +1,229 @@
+version: "3.9"
+
+networks:
+  minifood-net:
+    driver: bridge
+
+volumes:
+  mariadb_data:
+  loki_data:
+  grafana_data:
+
+services:
+
+  # ── DATABASE ────────────────────────────────────────────
+  mariadb:
+    image: mariadb:11.3
+    container_name: minifood-mariadb
+    restart: unless-stopped
+    networks:
+      - minifood-net
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:-minifood_root_2024}
+      MARIADB_USER: ${DB_USER:-minifood}
+      MARIADB_PASSWORD: ${DB_PASS:-minifood_pass_2024}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      - ./docker/mariadb/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── USER SERVICE :8081 ──────────────────────────────────
+  user-service:
+    build:
+      context: ./user-services
+      dockerfile: Dockerfile
+    container_name: minifood-user-service
+    restart: unless-stopped
+    networks:
+      - minifood-net
+    labels:
+      com.minifood.service: "user-service"
+    environment:
+      DB_HOST: mariadb
+      DB_NAME: userdb
+      DB_USER: ${DB_USER:-minifood}
+      DB_PASS: ${DB_PASS:-minifood_pass_2024}
+    ports:
+      - "8081:8081"
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  # ── FOOD SERVICE :8082 ──────────────────────────────────
+  food-service:
+    build:
+      context: ./food-services
+      dockerfile: Dockerfile
+    container_name: minifood-food-service
+    restart: unless-stopped
+    networks:
+      - minifood-net
+    labels:
+      com.minifood.service: "food-service"
+    environment:
+      DB_HOST: mariadb
+      DB_NAME: fooddb
+      DB_USER: ${DB_USER:-minifood}
+      DB_PASS: ${DB_PASS:-minifood_pass_2024}
+    ports:
+      - "8082:8082"
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8082/foods/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  # ── ORDER SERVICE :8083 ─────────────────────────────────
+  order-service:
+    build:
+      context: ./order-services
+      dockerfile: Dockerfile
+    container_name: minifood-order-service
+    restart: unless-stopped
+    networks:
+      - minifood-net
+    labels:
+      com.minifood.service: "order-service"
+    environment:
+      DB_HOST: mariadb
+      DB_NAME: orderdb
+      DB_USER: ${DB_USER:-minifood}
+      DB_PASS: ${DB_PASS:-minifood_pass_2024}
+      USER_SERVICE_URL: http://user-service:8081
+      FOOD_SERVICE_URL: http://food-service:8082
+    ports:
+      - "8083:8083"
+    depends_on:
+      user-service:
+        condition: service_healthy
+      food-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8083/orders/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  # ── PAYMENT SERVICE :8084 ───────────────────────────────
+  payment-service:
+    build:
+      context: ./payment-services
+      dockerfile: Dockerfile
+    container_name: minifood-payment-service
+    restart: unless-stopped
+    networks:
+      - minifood-net
+    labels:
+      com.minifood.service: "payment-service"
+    environment:
+      DB_HOST: mariadb
+      DB_NAME: paymentdb
+      DB_USER: ${DB_USER:-minifood}
+      DB_PASS: ${DB_PASS:-minifood_pass_2024}
+      ORDER_SERVICE_URL: http://order-service:8083
+    ports:
+      - "8084:8084"
+    depends_on:
+      order-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8084/payments/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  # ── FRONTEND :3000 ──────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_USER_SERVICE_URL: http://${FRONTEND_API_HOST:-localhost}:8081
+        VITE_FOOD_SERVICE_URL: http://${FRONTEND_API_HOST:-localhost}:8082
+        VITE_ORDER_SERVICE_URL: http://${FRONTEND_API_HOST:-localhost}:8083
+        VITE_PAYMENT_SERVICE_URL: http://${FRONTEND_API_HOST:-localhost}:8084
+    container_name: minifood-frontend
+    restart: unless-stopped
+    networks:
+      - minifood-net
+    ports:
+      - "3000:80"
+    depends_on:
+      - user-service
+      - food-service
+      - order-service
+      - payment-service
+
+  # ── LOKI (Log Storage) :3100 ────────────────────────────
+  loki:
+    image: grafana/loki:2.9.4
+    container_name: minifood-loki
+    restart: unless-stopped
+    networks:
+      - minifood-net
+    ports:
+      - "3100:3100"
+    volumes:
+      - loki_data:/loki
+      - ./docker/loki/loki-config.yaml:/etc/loki/local-config.yaml:ro
+    command: -config.file=/etc/loki/local-config.yaml
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3100/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ── PROMTAIL (Log Collector) ────────────────────────────
+  promtail:
+    image: grafana/promtail:2.9.4
+    container_name: minifood-promtail
+    restart: unless-stopped
+    networks:
+      - minifood-net
+    volumes:
+      - ./docker/promtail/promtail-config.yaml:/etc/promtail/config.yaml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    command: -config.file=/etc/promtail/config.yaml
+    depends_on:
+      loki:
+        condition: service_healthy
+
+  # ── GRAFANA (Log Dashboard) :3001 ──────────────────────
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: minifood-grafana
+    restart: unless-stopped
+    networks:
+      - minifood-net
+    ports:
+      - "3001:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./docker/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    depends_on:
+      loki:
+        condition: service_healthy

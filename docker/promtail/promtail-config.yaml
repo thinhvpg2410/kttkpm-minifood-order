@@ -1,0 +1,45 @@
+server:
+  http_listen_port: 9080
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: minifood-services
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 5s
+        # Xóa filter label để lấy log của TẤT CẢ container trong project
+    relabel_configs:
+      # Chỉ giữ lại các container có tên bắt đầu bằng /minifood-
+      - source_labels: [__meta_docker_container_name]
+        regex: '/minifood-.*'
+        action: keep
+      
+      # Lấy tên container làm label (bỏ dấu / ở đầu)
+      - source_labels: [__meta_docker_container_name]
+        target_label: container
+        regex: '/(.*)'
+        replacement: '$1'
+        
+      # Giữ job name
+      - target_label: job
+        replacement: minifood
+        
+    pipeline_stages:
+      # Thử parse JSON cho các service Spring Boot
+      # Nếu container không log JSON (như mariadb, frontend), stage này sẽ bị bỏ qua và log vẫn được giữ nguyên
+      - json:
+          expressions:
+            level: level
+            message: message
+            logger: logger
+            service: service
+      - labels:
+          level:
+          service:
+      - output:
+          source: message
